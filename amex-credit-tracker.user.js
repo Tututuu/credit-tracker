@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amex Personal Credit Tracker
 // @namespace    local.amex-credit-tracker
-// @version      0.2.1
+// @version      0.2.3
 // @description  Personal Amex benefit credit tracker dashboard.
 // @match        https://global.americanexpress.com/*
 // @match        https://*.americanexpress.com/*
@@ -50,6 +50,7 @@
   const STORAGE_KEYS = {
     accounts: 'act.accounts.v1',
     trackers: 'act.trackers.v1',
+    checkedCredits: 'act.checkedCredits.v1',
     lastUpdated: 'act.lastUpdated.v1',
     keywords: 'act.keywords.v1',
     hideAchieved: 'act.hideAchieved.v1',
@@ -68,12 +69,14 @@
     const [
       accounts,
       trackers,
+      checkedCredits,
       lastUpdated,
       keywords,
       hideAchieved,
     ] = await Promise.all([
       Storage.read(STORAGE_KEYS.accounts, []),
       Storage.read(STORAGE_KEYS.trackers, []),
+      Storage.read(STORAGE_KEYS.checkedCredits, {}),
       Storage.read(STORAGE_KEYS.lastUpdated, null),
       Storage.read(STORAGE_KEYS.keywords, DEFAULT_TRACKED_BENEFIT_KEYWORDS),
       Storage.read(STORAGE_KEYS.hideAchieved, false),
@@ -82,6 +85,7 @@
     return {
       accounts: AccountRepository.normalizeStoredAccounts(accounts),
       trackers: Collection.asArray(trackers),
+      checkedCredits: CheckedCreditRepository.normalize(checkedCredits),
       lastUpdated,
       keywords: Text.normalizeStoredKeywords(keywords),
       hideAchieved,
@@ -153,6 +157,12 @@
 
     uniqueValues(values) {
       return Array.from(new Set(values.filter((value) => value != null && value !== '')));
+    },
+
+    objectEntries(value) {
+      return value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.entries(value)
+        : [];
     },
   };
 
@@ -402,7 +412,7 @@
       const accounts = DataExtractor.extractAccounts(responseData);
       if (accounts.length === 0) return;
 
-      AccountRepository.mergeAccounts(accounts);
+      AccountRepository.mergeAccounts(accounts, { pruneMissing: true });
       state.status = `Found ${state.accounts.length} active credit card ${Runtime.plural(state.accounts.length, 'account')}`;
       state.error = '';
       MemberRefresh.schedule();
@@ -423,9 +433,13 @@
       const requestAccounts = DataExtractor.extractPayloadAccountTokens(requestPayload);
       const fallbackAccountToken = requestAccounts.length === 1 ? requestAccounts[0] : null;
       const trackers = DataExtractor.extractTrackers(responseData, fallbackAccountToken);
-      if (trackers.length === 0) return;
+      if (trackers.length === 0 && requestAccounts.length === 0) return;
 
-      TrackerRepository.mergeTrackers(trackers);
+      if (TrackerRepository.canReplaceAccountsFromResponse(requestAccounts, trackers)) {
+        TrackerRepository.replaceTrackersForAccounts(requestAccounts, trackers);
+      } else {
+        TrackerRepository.mergeTrackers(trackers);
+      }
       state.status = `Updated ${state.trackers.length} benefit ${Runtime.plural(state.trackers.length, 'tracker')}`;
       state.error = '';
       state.lastUpdated = Runtime.nowIso();
@@ -572,8 +586,12 @@
       return TRACKED_CARD_LAST_FOUR_PATTERN.test(digits.slice(-4));
     },
 
-    mergeAccounts(accounts) {
-      const byToken = new Map(state.accounts.map((account) => [account.accountToken, account]));
+    mergeAccounts(accounts, options = {}) {
+      const incomingTokens = new Set(accounts.map((account) => account.accountToken).filter(Boolean));
+      const currentAccounts = options.pruneMissing
+        ? state.accounts.filter((account) => incomingTokens.has(account.accountToken))
+        : state.accounts;
+      const byToken = new Map(currentAccounts.map((account) => [account.accountToken, account]));
       accounts.forEach((account) => {
         byToken.set(account.accountToken, AccountRepository.mergeAccount(byToken.get(account.accountToken), account));
       });
@@ -597,10 +615,11 @@
 
     mergeAccount(current = {}, next = {}) {
       const merged = { ...current, ...next };
-      const productDescriptions = Collection.uniqueValues([
-        ...AccountRepository.productDescriptionsForAccount(current),
-        ...AccountRepository.productDescriptionsForAccount(next),
-      ]);
+      const currentProductDescriptions = AccountRepository.productDescriptionsForAccount(current);
+      const nextProductDescriptions = AccountRepository.productDescriptionsForAccount(next);
+      const productDescriptions = nextProductDescriptions.length > 0
+        ? nextProductDescriptions
+        : currentProductDescriptions;
       return {
         ...merged,
         productDescription: productDescriptions[0] || '',
@@ -686,6 +705,18 @@
       TrackerRepository.mergeTrackers(trackers);
     },
 
+    canReplaceAccountsFromResponse(accountTokens, trackers) {
+      const requestedTokens = new Set(accountTokens.filter(Boolean));
+      if (requestedTokens.size === 0) return false;
+      if (requestedTokens.size === 1) return true;
+      if (trackers.length === 0) return false;
+
+      const returnedTokens = new Set(trackers.map((tracker) => tracker.accountToken).filter(Boolean));
+      if (returnedTokens.size === 0) return false;
+
+      return Array.from(requestedTokens).every((token) => returnedTokens.has(token));
+    },
+
     persist() {
       Storage.write(STORAGE_KEYS.trackers, state.trackers);
       Storage.write(STORAGE_KEYS.lastUpdated, state.lastUpdated);
@@ -706,6 +737,25 @@
       const accountCompare = leftAccount.localeCompare(rightAccount);
       if (accountCompare !== 0) return accountCompare;
       return left.benefitName.localeCompare(right.benefitName);
+    },
+  };
+
+  const CheckedCreditRepository = {
+    normalize(value) {
+      return Object.fromEntries(Collection.objectEntries(value).filter(([_key, checked]) => checked === true));
+    },
+
+    isChecked(tracker) {
+      return state.checkedCredits[TrackerRepository.trackerKey(tracker)] === true;
+    },
+
+    setChecked(key, checked) {
+      if (checked) {
+        state.checkedCredits[key] = true;
+      } else {
+        delete state.checkedCredits[key];
+      }
+      Storage.write(STORAGE_KEYS.checkedCredits, state.checkedCredits);
     },
   };
 
@@ -928,6 +978,11 @@
         Storage.write(STORAGE_KEYS.keywords, state.keywords);
         Dashboard.render();
       });
+      panel.querySelectorAll('[data-act-credit-checked]').forEach((checkbox) => {
+        checkbox.addEventListener('change', (event) => {
+          CheckedCreditRepository.setChecked(event.currentTarget.dataset.actCreditChecked, Boolean(event.currentTarget.checked));
+        });
+      });
     },
 
     async refreshAll() {
@@ -1043,6 +1098,8 @@
       const account = AccountRepository.accountForToken(tracker.accountToken);
       const currencySymbol = tracker.targetCurrencySymbol || '$';
       const progress = Format.trackerProgressPercent(tracker);
+      const checkedKey = TrackerRepository.trackerKey(tracker);
+      const checkedLabel = `Mark ${tracker.benefitName || 'credit'} for ${AccountRepository.maskAccount(account)} as used but not posted`;
 
       return `
         <tr>
@@ -1053,6 +1110,14 @@
           <td class="act-money-cell">${Text.escapeHtml(Format.money(tracker.remainingAmount, currencySymbol))}</td>
           <td>
             <div class="act-progress" title="${Text.escapeHtml(Format.status(tracker.status) || `${progress}%`)}">
+              <input
+                class="act-credit-check"
+                type="checkbox"
+                data-act-credit-checked="${Text.escapeHtml(checkedKey)}"
+                aria-label="${Text.escapeHtml(checkedLabel)}"
+                title="${Text.escapeHtml(checkedLabel)}"
+                ${CheckedCreditRepository.isChecked(tracker) ? 'checked' : ''}
+              >
               <div class="act-progress-track">
                 <span class="act-progress-fill ${Format.progressClassName(progress)}" style="width: ${progress}%"></span>
               </div>
@@ -1322,6 +1387,7 @@
       return {
         accounts: state.accounts.map(Diagnostics.sanitizeAccount),
         trackers: state.trackers.map(Diagnostics.sanitizeTracker),
+        checkedCredits: Diagnostics.sanitizeCheckedCredits(state.checkedCredits),
         lastUpdated: state.lastUpdated,
         keywords: state.keywords,
         hideAchieved: state.hideAchieved,
@@ -1367,6 +1433,14 @@
       };
     },
 
+    sanitizeCheckedCredits(checkedCredits) {
+      return Object.fromEntries(Collection.objectEntries(checkedCredits).map(([key, checked]) => {
+        const parts = String(key).split('|');
+        parts[0] = Diagnostics.maskToken(parts[0]);
+        return [parts.join('|'), checked];
+      }));
+    },
+
     maskToken(token) {
       if (!token) return '';
       const value = String(token);
@@ -1377,12 +1451,14 @@
     clearCache() {
       state.accounts = [];
       state.trackers = [];
+      state.checkedCredits = {};
       state.lastUpdated = null;
       state.refreshFailures = [];
       state.skippedAccounts = [];
       state.memberError = '';
       Storage.write(STORAGE_KEYS.accounts, []);
       Storage.write(STORAGE_KEYS.trackers, []);
+      Storage.write(STORAGE_KEYS.checkedCredits, {});
       Storage.write(STORAGE_KEYS.lastUpdated, null);
       Dashboard.render();
     },
@@ -1692,10 +1768,18 @@
 
         .act-progress {
           display: grid;
-          grid-template-columns: minmax(84px, 1fr) 42px;
+          grid-template-columns: 16px minmax(84px, 1fr) 42px;
           align-items: center;
           gap: 8px;
-          max-width: 180px;
+          max-width: 210px;
+        }
+
+        .act-credit-check {
+          width: 16px;
+          height: 16px;
+          margin: 0;
+          accent-color: #006fc9;
+          cursor: pointer;
         }
 
         .act-progress-track {
