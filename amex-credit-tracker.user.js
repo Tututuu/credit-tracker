@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Amex Personal Credit Tracker
 // @namespace    local.amex-credit-tracker
-// @version      0.2.3
+// @version      0.2.4
 // @description  Personal Amex benefit credit tracker dashboard.
 // @match        https://global.americanexpress.com/*
 // @match        https://*.americanexpress.com/*
@@ -82,9 +82,15 @@
       Storage.read(STORAGE_KEYS.hideAchieved, false),
     ]);
 
+    const storedTrackers = Collection.asArray(trackers);
+    const normalizedTrackers = TrackerRepository.normalizeStoredTrackers(storedTrackers, accounts);
+    if (normalizedTrackers.some((tracker, index) => tracker !== storedTrackers[index])) {
+      Storage.write(STORAGE_KEYS.trackers, normalizedTrackers);
+    }
+
     return {
       accounts: AccountRepository.normalizeStoredAccounts(accounts),
-      trackers: Collection.asArray(trackers),
+      trackers: normalizedTrackers,
       checkedCredits: CheckedCreditRepository.normalize(checkedCredits),
       lastUpdated,
       keywords: Text.normalizeStoredKeywords(keywords),
@@ -96,6 +102,7 @@
       loading: false,
       memberLoading: false,
       memberError: '',
+      memberProductTokens: new Set(),
       panelOpen: false,
       refreshTimer: null,
       memberRefreshTimer: null,
@@ -508,7 +515,6 @@
       if (!Runtime.isActiveStatus(status)) return;
 
       const productDescription = Text.stringOrEmpty(memberAccount.product?.description || memberAccount.productDescription).trim();
-      const productDescriptions = Collection.uniqueValues([productDescription]);
 
       found.push({
         accountToken,
@@ -517,7 +523,6 @@
         status: Array.isArray(status) ? status.join(', ') : Text.stringOrEmpty(status),
         productRelationshipType: 'CREDIT_CARD_ACCOUNT',
         productDescription,
-        productDescriptions,
       });
     },
 
@@ -576,7 +581,11 @@
     normalizeStoredAccounts(value) {
       return Collection.asArray(value).filter((account) => {
         return AccountRepository.isTrackedCardDisplayNumber(account?.displayAccountNumber);
-      }).map((account) => AccountRepository.normalizeAccount(account));
+      }).map((account) => {
+        const descriptions = AccountRepository.storedProductDescriptions(account);
+        const { productDescriptions, ...current } = account;
+        return { ...current, productDescription: descriptions.length === 1 ? descriptions[0] : '' };
+      });
     },
 
     isTrackedCardDisplayNumber(displayAccountNumber) {
@@ -592,42 +601,29 @@
         ? state.accounts.filter((account) => incomingTokens.has(account.accountToken))
         : state.accounts;
       const byToken = new Map(currentAccounts.map((account) => [account.accountToken, account]));
+      const observedProducts = new Map();
       accounts.forEach((account) => {
-        byToken.set(account.accountToken, AccountRepository.mergeAccount(byToken.get(account.accountToken), account));
+        const previous = byToken.get(account.accountToken);
+        byToken.set(account.accountToken, {
+          ...previous,
+          ...account,
+          productDescription: account.productDescription || previous?.productDescription || '',
+        });
+        if (account.productDescription) {
+          state.memberProductTokens.add(account.accountToken);
+          observedProducts.set(account.accountToken, account.productDescription);
+        }
       });
 
       state.accounts = Array.from(byToken.values())
-        .map((account) => AccountRepository.normalizeAccount(account))
         .sort(AccountRepository.compareAccounts)
         .filter((account) => AccountRepository.isTrackedCardDisplayNumber(account.displayAccountNumber));
 
+      TrackerRepository.fillProductDescriptions(observedProducts);
       Storage.write(STORAGE_KEYS.accounts, state.accounts);
     },
 
-    normalizeAccount(account) {
-      const productDescriptions = AccountRepository.productDescriptionsForAccount(account);
-      return {
-        ...account,
-        productDescription: productDescriptions[0] || '',
-        productDescriptions,
-      };
-    },
-
-    mergeAccount(current = {}, next = {}) {
-      const merged = { ...current, ...next };
-      const currentProductDescriptions = AccountRepository.productDescriptionsForAccount(current);
-      const nextProductDescriptions = AccountRepository.productDescriptionsForAccount(next);
-      const productDescriptions = nextProductDescriptions.length > 0
-        ? nextProductDescriptions
-        : currentProductDescriptions;
-      return {
-        ...merged,
-        productDescription: productDescriptions[0] || '',
-        productDescriptions,
-      };
-    },
-
-    productDescriptionsForAccount(account) {
+    storedProductDescriptions(account) {
       return Collection.uniqueValues([
         ...Collection.asArray(account?.productDescriptions),
         account?.productDescription,
@@ -685,12 +681,68 @@
   };
 
   const TrackerRepository = {
-    mergeTrackers(trackers) {
-      const byKey = new Map(state.trackers.map((tracker) => [TrackerRepository.trackerKey(tracker), tracker]));
+    normalizeStoredTrackers(trackers, accounts) {
+      const productsByToken = new Map(Collection.asArray(accounts).filter(Boolean).map((account) => [
+        account.accountToken,
+        AccountRepository.storedProductDescriptions(account),
+      ]));
+
+      return trackers.map((tracker) => {
+        if (Object.hasOwn(tracker, 'productDescription')) return tracker;
+
+        const descriptions = productsByToken.get(tracker.accountToken) || [];
+        return { ...tracker, productDescription: TrackerRepository.legacyProductDescription(tracker, descriptions) };
+      });
+    },
+
+    legacyProductDescription(tracker, descriptions) {
+      if (descriptions.length <= 1) return descriptions[0] || '';
+
+      // Recover the reported Dell tracker from caches spanning a Business Gold upgrade.
+      const originalProduct = descriptions[0];
+      if (/^\$150 Dell Technologies Statement Credits$/i.test(tracker.benefitName)
+        && /^Business Gold Card[®™]?$/i.test(originalProduct)
+        && descriptions.some((description) => /^Business Platinum Card[®™]?$/i.test(description))) {
+        return originalProduct;
+      }
+
+      // Keep ambiguous legacy attribution blank even after the current product loads.
+      return null;
+    },
+
+    fillProductDescriptions(observedProducts) {
+      if (observedProducts.size === 0) return;
+
+      let changed = false;
+      state.trackers = state.trackers.map((tracker) => {
+        const productDescription = observedProducts.get(tracker.accountToken);
+        if (tracker.productDescription !== '' || !productDescription) return tracker;
+
+        changed = true;
+        return { ...tracker, productDescription };
+      });
+      if (changed) Storage.write(STORAGE_KEYS.trackers, state.trackers);
+    },
+
+    mergeTrackers(trackers, replacedTokens = new Set()) {
+      const previousByKey = new Map(state.trackers.map((tracker) => [TrackerRepository.trackerKey(tracker), tracker]));
+      const byKey = new Map(previousByKey);
+      if (replacedTokens.size > 0) {
+        previousByKey.forEach((tracker, key) => {
+          if (replacedTokens.has(tracker.accountToken)) byKey.delete(key);
+        });
+      }
+
       trackers.forEach((tracker) => {
-        byKey.set(TrackerRepository.trackerKey(tracker), {
-          ...byKey.get(TrackerRepository.trackerKey(tracker)),
+        const key = TrackerRepository.trackerKey(tracker);
+        const previous = previousByKey.get(key);
+        const productDescription = previous
+          ? previous.productDescription
+          : TrackerRepository.observedProductDescription(tracker.accountToken);
+        byKey.set(key, {
+          ...byKey.get(key),
           ...tracker,
+          productDescription,
         });
       });
 
@@ -698,11 +750,12 @@
     },
 
     replaceTrackersForAccounts(accountTokens, trackers) {
-      const tokenSet = new Set(accountTokens.filter(Boolean));
-      if (tokenSet.size > 0) {
-        state.trackers = state.trackers.filter((tracker) => !tokenSet.has(tracker.accountToken));
-      }
-      TrackerRepository.mergeTrackers(trackers);
+      TrackerRepository.mergeTrackers(trackers, new Set(accountTokens.filter(Boolean)));
+    },
+
+    observedProductDescription(accountToken) {
+      if (!state.memberProductTokens.has(accountToken)) return '';
+      return AccountRepository.accountForToken(accountToken).productDescription || '';
     },
 
     canReplaceAccountsFromResponse(accountTokens, trackers) {
@@ -1197,10 +1250,7 @@
     benefitTitle(trackers) {
       const sample = trackers[0] || {};
       const benefitName = sample.benefitName || 'Unknown credit';
-      const productDescriptions = Collection.uniqueValues(trackers.flatMap((tracker) => {
-        const account = AccountRepository.accountForToken(tracker.accountToken);
-        return AccountRepository.productDescriptionsForAccount(account);
-      }));
+      const productDescriptions = Collection.uniqueValues(trackers.map((tracker) => tracker.productDescription));
 
       if (productDescriptions.length === 0) return benefitName;
       return `${benefitName} -- ${productDescriptions.join(' / ')}`;
@@ -1456,6 +1506,7 @@
       state.refreshFailures = [];
       state.skippedAccounts = [];
       state.memberError = '';
+      state.memberProductTokens.clear();
       Storage.write(STORAGE_KEYS.accounts, []);
       Storage.write(STORAGE_KEYS.trackers, []);
       Storage.write(STORAGE_KEYS.checkedCredits, {});
